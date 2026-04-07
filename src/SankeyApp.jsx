@@ -2,7 +2,6 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import * as XLSX from "xlsx";
 
-// PDF.js worker — CDN
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.mjs`;
 
 // ─── Design Tokens ───
@@ -70,85 +69,158 @@ function formatInputNum(v) {
   return Number(v).toLocaleString();
 }
 
-// ─── P&L keyword matchers ───
-const KW = {
-  revenue: /^(매출액|매출|총매출|매출수익|순매출|영업수익|revenue|sales|net\s*sales)/i,
-  prodRev: /제품매출|제품\s*매출/i,
-  goodsRev: /상품매출|상품\s*매출/i,
-  otherRev: /기타매출|기타\s*수익|기타\s*영업/i,
-  cogs: /^(매출원가|매출\s*원가|원가|cost\s*of|cogs)/i,
-  rawMat: /원재료|원자재|재료비|raw\s*mat/i,
-  labor: /노무비|인건비|급여|labor/i,
-  mfgExp: /제조경비|제조\s*간접|경비|manufacturing/i,
-  grossProfit: /매출총이익|매출\s*총\s*이익|gross\s*profit/i,
-  sgaTotal: /판매비와\s*관리비|판관비|판매\s*관리비|sg&?a|selling.*admin/i,
-  selling: /판매비|판매\s*비/i,
-  admin: /관리비|관리\s*비|일반\s*관리/i,
-  opIncome: /영업이익|영업\s*이익|operating\s*(income|profit)/i,
-  intIncome: /이자수익|이자\s*수익|interest\s*income/i,
-  intExp: /이자비용|이자\s*비용|interest\s*expense/i,
-  otherNonOp: /기타\s*영업외|영업외|non.?op/i,
-  pbt: /법인세차감전|세전|법인세\s*차감\s*전|income\s*before\s*tax|pre.?tax/i,
-  tax: /법인세|법인세\s*비용|income\s*tax/i,
-  netIncome: /당기순이익|당기\s*순\s*이익|순이익|net\s*(income|profit)/i,
-};
-
-function matchKW(text) {
-  const t = text.replace(/\s+/g, ' ').trim();
-  for (const [key, rx] of Object.entries(KW)) {
-    if (rx.test(t)) return key;
-  }
-  return null;
-}
-
-// ─── Parse number from Korean financial text ───
+// ─── Parse number ───
 function parseFinNum(text) {
-  if (!text) return 0;
+  if (!text && text !== 0) return 0;
   let s = String(text).replace(/,/g, '').replace(/\s/g, '').replace(/원/g, '');
-  // Handle parentheses = negative
-  const neg = s.includes('(') || s.includes(')') || s.includes('△');
+  const neg = s.includes('(') || s.includes(')') || s.includes('△') || s.startsWith('-');
   s = s.replace(/[()△\-]/g, '');
   const n = parseFloat(s);
   if (isNaN(n)) return 0;
   return neg ? -n : n;
 }
 
-// ─── Parse structured data → manual values ───
+// ─── 국세청 표준손익계산서 키워드 매칭 (홈택스 PDF 전용) ───
+// 매칭 규칙: 로마숫자/번호 prefix 제거 후 핵심 키워드 매칭
+function cleanLabel(text) {
+  return text
+    .replace(/^[IⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩXx]+\s*[.．·]\s*/, '') // 로마숫자 prefix
+    .replace(/^\(\d+\)\s*/, '') // (1) 같은 prefix
+    .replace(/^\d+\s*[.．·]\s*/, '') // 번호 prefix: "1.", "2."
+    .replace(/^[가나다라마바사]\s*[.．·]\s*/, '') // 가. 나. 등
+    .trim();
+}
+
+const PL_PATTERNS = [
+  // [regex, mapped key, priority] — higher priority = prefer this match
+  // 매출
+  [/^매출액$/,                    'revenue', 10],
+  [/^제품매출/,                   'prodRev', 5],
+  [/^상품매출/,                   'goodsRev', 5],
+  [/^기타매출|^기타영업수익/,      'otherRev', 5],
+  // 매출원가
+  [/^매출원가$/,                  'cogs', 10],
+  [/^재료비/,                     'rawMat', 5],
+  [/^노무비/,                     'labor', 5],
+  [/^경비$/,                      'mfgExp', 5],
+  [/^제조원가/,                   'mfgTotal', 5],
+  // 매출총손익
+  [/^매출총(손익|이익)/,           'grossProfit', 10],
+  // 판관비
+  [/^판매비와\s*관리비|^판관비/,   'sgaTotal', 10],
+  [/^급여$/,                      'salary', 3],
+  [/^퇴직급여/,                   'retirement', 3],
+  [/^복리후생비/,                 'welfare', 3],
+  [/^임차료/,                     'rent', 3],
+  [/^광고선전비/,                 'advertising', 3],
+  [/^지급수수료/,                 'fees', 3],
+  [/^운반비/,                     'shipping', 3],
+  [/^소모품비/,                   'supplies', 3],
+  // 영업손익
+  [/^영업(손익|이익)/,             'opIncome', 10],
+  // 영업외수익
+  [/^영업외수익/,                 'nonOpIncome', 8],
+  [/^이자수익/,                   'intIncome', 5],
+  [/^외환차익/,                   'fxGain', 3],
+  [/^기타잡이익/,                 'miscIncome', 3],
+  // 영업외비용
+  [/^영업외비용/,                 'nonOpExp', 8],
+  [/^이자비용/,                   'intExp', 5],
+  [/^외환차손/,                   'fxLoss', 3],
+  // 세전/세후
+  [/^법인세비용차감전|^법인세차감전/, 'pbt', 10],
+  [/^법인세비용$/,                'tax', 10],
+  [/^당기순(손익|이익)/,           'netIncome', 10],
+];
+
+function matchPL(rawLabel) {
+  const label = cleanLabel(rawLabel);
+  for (const [rx, key] of PL_PATTERNS) {
+    if (rx.test(label)) return key;
+  }
+  return null;
+}
+
+// ─── Extract financials from label-value rows ───
 function extractFinancials(rows) {
-  // rows: array of { label, value }
   const vals = {};
+  const sgaItems = [];
 
   for (const r of rows) {
-    const key = matchKW(r.label);
-    const v = Math.abs(r.value);
-    if (!key || v === 0) continue;
+    const key = matchPL(r.label);
+    const v = r.value; // keep sign for now
+    if (!key) continue;
 
     switch (key) {
-      case 'prodRev': vals['제품매출'] = v; break;
-      case 'goodsRev': vals['상품매출'] = v; break;
-      case 'otherRev': vals['기타매출'] = v; break;
-      case 'revenue':
-        // If no sub-items, use as 제품매출
-        if (!vals['제품매출'] && !vals['상품매출']) vals['제품매출'] = v;
+      case 'revenue': vals._revenue = Math.abs(v); break;
+      case 'prodRev': vals['제품매출'] = Math.abs(v); break;
+      case 'goodsRev': vals['상품매출'] = Math.abs(v); break;
+      case 'otherRev': vals['기타매출'] = Math.abs(v); break;
+      case 'cogs': vals._cogs = Math.abs(v); break;
+      case 'rawMat': vals['원재료비'] = Math.abs(v); break;
+      case 'labor': vals['노무비'] = Math.abs(v); break;
+      case 'mfgExp': vals['제조경비'] = Math.abs(v); break;
+      case 'mfgTotal': vals._mfgTotal = Math.abs(v); break;
+      case 'sgaTotal': vals._sgaTotal = Math.abs(v); break;
+      case 'salary': case 'retirement': case 'welfare': case 'rent':
+      case 'advertising': case 'fees': case 'shipping': case 'supplies':
+        sgaItems.push({ key, label: r.label, value: Math.abs(v) });
         break;
-      case 'rawMat': vals['원재료비'] = v; break;
-      case 'labor': vals['노무비'] = v; break;
-      case 'mfgExp': vals['제조경비'] = v; break;
-      case 'cogs':
-        if (!vals['원재료비'] && !vals['노무비'] && !vals['제조경비']) vals['원재료비'] = v;
-        break;
-      case 'selling': vals['판매비'] = v; break;
-      case 'admin': vals['관리비'] = v; break;
-      case 'sgaTotal':
-        if (!vals['판매비'] && !vals['관리비']) vals['판매비'] = v;
-        break;
-      case 'intIncome': vals['이자수익'] = v; break;
-      case 'intExp': vals['이자비용'] = v; break;
-      case 'otherNonOp': vals['기타손익'] = v; break;
-      case 'tax': vals['법인세'] = v; break;
+      case 'intIncome': vals['이자수익'] = Math.abs(v); break;
+      case 'intExp': vals['이자비용'] = Math.abs(v); break;
+      case 'fxGain': case 'miscIncome':
+        vals._otherIncome = (vals._otherIncome || 0) + Math.abs(v); break;
+      case 'fxLoss':
+        vals._otherExp = (vals._otherExp || 0) + Math.abs(v); break;
+      case 'tax': vals['법인세'] = Math.abs(v); break;
       default: break;
     }
   }
+
+  // Fill revenue if only total given
+  if (vals._revenue && !vals['제품매출'] && !vals['상품매출']) {
+    vals['제품매출'] = vals._revenue;
+  }
+
+  // Fill cost breakdown: if we have cogs total but no breakdown
+  if (vals._cogs && !vals['원재료비'] && !vals['노무비'] && !vals['제조경비']) {
+    vals['원재료비'] = vals._cogs;
+  }
+  // If we have mfg total as the cogs proxy
+  if (vals._mfgTotal && !vals._cogs && !vals['원재료비']) {
+    vals['원재료비'] = vals._mfgTotal;
+  }
+
+  // Fill SGA: if total but no breakdown, use total as 판매비
+  if (vals._sgaTotal && sgaItems.length === 0) {
+    vals['판매비'] = vals._sgaTotal;
+  } else if (vals._sgaTotal) {
+    // Split: 급여+퇴직 → 관리비계, 나머지 → 판매비계
+    const adminKeys = ['salary', 'retirement', 'welfare', 'rent'];
+    let adminTotal = 0, sellTotal = 0;
+    sgaItems.forEach(it => {
+      if (adminKeys.includes(it.key)) adminTotal += it.value;
+      else sellTotal += it.value;
+    });
+    // If we have decent breakdown, use it; otherwise just split
+    if (adminTotal > 0 || sellTotal > 0) {
+      vals['관리비'] = adminTotal;
+      vals['판매비'] = vals._sgaTotal - adminTotal;
+    } else {
+      vals['판매비'] = vals._sgaTotal;
+    }
+  }
+
+  // Aggregate 기타손익
+  const otherNonOp = (vals._otherExp || 0);
+  if (otherNonOp > 0) vals['기타손익'] = otherNonOp;
+
+  // Clean internal keys
+  delete vals._revenue; delete vals._cogs; delete vals._mfgTotal;
+  delete vals._sgaTotal; delete vals._otherIncome; delete vals._otherExp;
+
+  // Remove zero entries
+  Object.keys(vals).forEach(k => { if (!vals[k]) delete vals[k]; });
 
   return Object.keys(vals).length > 0 ? vals : null;
 }
@@ -159,7 +231,6 @@ function parseCSV(text) {
   if (lines.length < 2) return null;
   const header = lines[0].split(",").map(s => s.trim());
 
-  // Format A: 구분,항목,금액 (3 cols)
   if (header.length >= 3) {
     const rows = lines.slice(1).map(l => { const p = l.split(",").map(s => s.trim()); return { col1: p[0], col2: p[1], value: parseFinNum(p[2]) }; });
     const ns = new Set(), lks = [];
@@ -169,7 +240,6 @@ function parseCSV(text) {
     }
   }
 
-  // Format B: 항목,금액 (2 cols) → extract financials
   if (header.length >= 2) {
     const rows = lines.slice(1).map(l => {
       const p = l.split(",").map(s => s.trim());
@@ -190,12 +260,10 @@ function parseExcel(arrayBuffer) {
     const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
     if (!data || data.length < 2) return null;
 
-    // Try to find label + value columns
     const rows = [];
-    for (let i = 1; i < data.length; i++) {
+    for (let i = 0; i < data.length; i++) {
       const row = data[i];
       if (!row || row.length < 2) continue;
-      // Find first string and first number
       let label = '', value = 0;
       for (const cell of row) {
         if (typeof cell === 'string' && !label) label = cell.trim();
@@ -206,11 +274,10 @@ function parseExcel(arrayBuffer) {
 
     if (rows.length > 0) {
       const vals = extractFinancials(rows);
-      if (vals) return { type: 'manual', vals };
+      if (vals) return { type: 'manual', vals, rawRows: rows };
     }
 
-    // Try 3-column format
-    if (data[0].length >= 3) {
+    if (data[0] && data[0].length >= 3) {
       const ns = new Set(), lks = [];
       for (let i = 1; i < data.length; i++) {
         const r = data[i];
@@ -235,69 +302,136 @@ function parseExcel(arrayBuffer) {
   }
 }
 
-// ─── Parse PDF ───
+// ─── Parse PDF — optimized for 국세청 표준재무제표 ───
 async function parsePDF(arrayBuffer) {
   try {
     const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-    let allText = '';
+    const allRows = [];
+    let isIncomeStatement = false;
+    let isMfgStatement = false;
 
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const content = await page.getTextContent();
 
-      // Group text items by Y position (same line)
+      // Group text items by Y position
       const lineMap = {};
       for (const item of content.items) {
-        const y = Math.round(item.transform[5]); // Y coordinate
+        const y = Math.round(item.transform[5]);
         if (!lineMap[y]) lineMap[y] = [];
-        lineMap[y].push({ x: item.transform[4], text: item.str });
+        lineMap[y].push({ x: Math.round(item.transform[4]), text: item.str.trim() });
       }
 
-      // Sort lines by Y (descending = top to bottom in PDF)
       const sortedYs = Object.keys(lineMap).map(Number).sort((a, b) => b - a);
+
       for (const y of sortedYs) {
         const items = lineMap[y].sort((a, b) => a.x - b.x);
-        const lineText = items.map(i => i.text).join('\t');
-        allText += lineText + '\n';
-      }
-    }
+        const lineText = items.map(it => it.text).filter(Boolean).join(' ');
 
-    // Parse lines for label-value pairs
-    const rows = [];
-    const lines = allText.split('\n');
-
-    for (const line of lines) {
-      const parts = line.split('\t').map(s => s.trim()).filter(Boolean);
-      if (parts.length < 2) continue;
-
-      // Find the label (first Korean text) and value (number)
-      let label = '', value = 0;
-      for (const part of parts) {
-        if (/[가-힣]/.test(part) && !label) {
-          label = part;
+        // Detect section headers
+        if (/표준\s*손익\s*계산서|손익계산서/.test(lineText)) {
+          isIncomeStatement = true;
+          isMfgStatement = false;
+          continue;
         }
-        const num = parseFinNum(part);
-        if (num !== 0) value = num; // take last number (usually the total/current period)
-      }
+        if (/제조\s*원가\s*명세서|부속\s*명세서/.test(lineText)) {
+          isMfgStatement = true;
+          isIncomeStatement = false;
+          continue;
+        }
+        if (/표준\s*재무\s*상태표|재무상태표/.test(lineText)) {
+          isIncomeStatement = false;
+          isMfgStatement = false;
+          continue;
+        }
 
-      if (label && value !== 0) {
-        rows.push({ label, value });
+        if (!isIncomeStatement && !isMfgStatement) continue;
+
+        // Extract label and numbers from line items
+        // 홈택스 format: "계정과목  코드  금액" or items spread across x positions
+        // Strategy: find Korean text (label), skip 3-digit codes, grab numbers
+
+        let label = '';
+        const numbers = [];
+
+        for (const item of items) {
+          const t = item.text;
+          // Skip pure code numbers (1-3 digit, no comma)
+          if (/^\d{1,3}$/.test(t)) continue;
+          // Skip page numbers, dates, headers
+          if (/^\(\s*\d+\s*\/\s*\d+\s*\)$/.test(t)) continue;
+          if (/단위|사업자|법인명|코드|금\s*액|계\s*정\s*과\s*목/.test(t)) continue;
+          if (/^\d{4}년/.test(t)) continue;
+
+          // Number with commas or negative
+          const numMatch = t.match(/^[△\-\(]?[\d,]+[.\d]*\)?$/);
+          if (numMatch) {
+            const n = parseFinNum(t);
+            if (n !== 0 || t.match(/^0$/)) numbers.push(n);
+            continue;
+          }
+
+          // Korean text → label candidate
+          if (/[가-힣]/.test(t)) {
+            // Concatenate if multi-part label
+            if (label && item.x - (items[items.indexOf(item) - 1]?.x || 0) < 100) {
+              label += t;
+            } else if (!label) {
+              label = t;
+            }
+          }
+        }
+
+        if (label && numbers.length > 0) {
+          // Take the last number (usually the amount column)
+          const value = numbers[numbers.length - 1];
+          allRows.push({
+            label: label.trim(),
+            value,
+            section: isIncomeStatement ? 'PL' : 'MFG'
+          });
+        }
       }
     }
 
-    if (rows.length > 0) {
-      const vals = extractFinancials(rows);
-      if (vals) return { type: 'manual', vals, rawRows: rows };
+    if (allRows.length > 0) {
+      // Merge: prefer PL data, supplement with MFG for cost breakdown
+      const plRows = allRows.filter(r => r.section === 'PL');
+      const mfgRows = allRows.filter(r => r.section === 'MFG');
+
+      // Try PL first
+      let vals = extractFinancials(plRows);
+
+      // If we got PL but missing cost breakdown, supplement from MFG
+      if (vals && mfgRows.length > 0) {
+        const mfgVals = extractFinancials(mfgRows);
+        if (mfgVals) {
+          if (mfgVals['원재료비'] && !vals['원재료비']) vals['원재료비'] = mfgVals['원재료비'];
+          if (mfgVals['노무비'] && !vals['노무비']) vals['노무비'] = mfgVals['노무비'];
+          if (mfgVals['제조경비'] && !vals['제조경비']) vals['제조경비'] = mfgVals['제조경비'];
+        }
+      }
+
+      // If PL alone didn't work, try all rows
+      if (!vals) {
+        vals = extractFinancials(allRows);
+      }
+
+      if (vals) {
+        return { type: 'manual', vals, rawRows: allRows };
+      }
+
+      return { type: 'error', rawRows: allRows };
     }
 
-    return { type: 'error', rawText: allText, rawRows: rows };
+    return null;
   } catch (e) {
     console.error('PDF parse error:', e);
     return null;
   }
 }
 
-// ─── Manual Input → Data ───
+// ─── Manual Input → Sankey Data ───
 const MANUAL_FIELDS = [
   { group: "매출", items: [{ key: "제품매출", label: "제품매출" }, { key: "상품매출", label: "상품매출" }, { key: "기타매출", label: "기타매출" }] },
   { group: "매출원가", items: [{ key: "원재료비", label: "원재료비" }, { key: "노무비", label: "노무비" }, { key: "제조경비", label: "제조경비" }] },
@@ -371,9 +505,9 @@ async function downloadImg(svg, w, h, fmt) {
 async function downloadPDF(svg, w, h) {
   const pw = 595.28 * 2, ph = 841.89 * 2;
   const chartCanvas = await svgToCanvas(svg, w, h, T.surface);
-  const pdf = document.createElement("canvas");
-  pdf.width = pw; pdf.height = ph;
-  const ctx = pdf.getContext("2d");
+  const pdfC = document.createElement("canvas");
+  pdfC.width = pw; pdfC.height = ph;
+  const ctx = pdfC.getContext("2d");
   ctx.fillStyle = T.bg; ctx.fillRect(0, 0, pw, ph);
   ctx.fillStyle = T.text; ctx.font = "bold 32px sans-serif";
   ctx.fillText("조감도 — Financial Sankey", 60, 70);
@@ -381,13 +515,12 @@ async function downloadPDF(svg, w, h) {
   ctx.fillText(new Date().toLocaleDateString("ko-KR", { year: "numeric", month: "long", day: "numeric" }), 60, 105);
   const scale = Math.min((pw - 120) / w, (ph - 200) / h);
   const iw = w * scale, ih = h * scale;
-  const ox = (pw - iw) / 2;
-  ctx.drawImage(chartCanvas, ox, 140, iw, ih);
+  ctx.drawImage(chartCanvas, (pw - iw) / 2, 140, iw, ih);
   const a = document.createElement("a");
-  a.download = "sankey_chart_a4.png"; a.href = pdf.toDataURL("image/png"); a.click();
+  a.download = "sankey_chart_a4.png"; a.href = pdfC.toDataURL("image/png"); a.click();
 }
 
-// ─── NumInput ───
+// ─── Components ───
 function NumInput({ label, value, onChange, accent }) {
   const [focused, setFocused] = useState(false);
   const display = focused ? (value || "") : formatInputNum(value);
@@ -410,11 +543,9 @@ function NumInput({ label, value, onChange, accent }) {
   );
 }
 
-// ─── ChartView ───
 function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLink, svgRef, fileName }) {
   const [dlOpen, setDlOpen] = useState(false);
   const colorMap = {}; data.nodes.forEach(n => (colorMap[n.id] = n.color));
-
   return (
     <>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, flexWrap: "wrap", gap: 8 }}>
@@ -429,14 +560,11 @@ function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLin
             boxShadow: `0 2px 12px ${T.blue}40`, display: "flex", alignItems: "center", gap: 6,
           }}>⬇ 다운로드 <span style={{ fontSize: 9, opacity: 0.7 }}>▾</span></button>
           {dlOpen && (
-            <div style={{
-              position: "absolute", top: "110%", right: 0, background: T.surface, border: `1px solid ${T.border}`,
-              borderRadius: 12, padding: 6, minWidth: 170, zIndex: 99, boxShadow: `0 8px 32px ${T.bg}cc`,
-            }}>
+            <div style={{ position: "absolute", top: "110%", right: 0, background: T.surface, border: `1px solid ${T.border}`, borderRadius: 12, padding: 6, minWidth: 170, zIndex: 99, boxShadow: `0 8px 32px ${T.bg}cc` }}>
               {[
-                { label: "PNG 이미지 (고해상도)", fmt: "png", icon: "🖼" },
-                { label: "JPG 이미지", fmt: "jpg", icon: "📸" },
-                { label: "PDF A4 레이아웃", fmt: "pdf", icon: "📄" },
+                { label: "PNG (고해상도)", fmt: "png", icon: "🖼" },
+                { label: "JPG", fmt: "jpg", icon: "📸" },
+                { label: "PDF A4", fmt: "pdf", icon: "📄" },
               ].map(o => (
                 <button key={o.fmt} onClick={() => {
                   const s = svgRef.current; if (!s) return;
@@ -444,7 +572,7 @@ function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLin
                   setDlOpen(false);
                 }} style={{
                   display: "flex", alignItems: "center", gap: 10, width: "100%", padding: "10px 14px",
-                  background: "transparent", border: "none", color: T.text, cursor: "pointer", borderRadius: 8, fontSize: 13, textAlign: "left",
+                  background: "transparent", border: "none", color: T.text, cursor: "pointer", borderRadius: 8, fontSize: 13,
                 }}
                   onMouseEnter={e => (e.currentTarget.style.background = T.surfaceHover)}
                   onMouseLeave={e => (e.currentTarget.style.background = "transparent")}
@@ -454,9 +582,7 @@ function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLin
           )}
         </div>
       </div>
-
-      <div style={{ background: T.surface, borderRadius: 16, border: `1px solid ${T.border}`, overflow: "hidden", boxShadow: `0 8px 32px ${T.bg}80` }}
-        onClick={() => setDlOpen(false)}>
+      <div style={{ background: T.surface, borderRadius: 16, border: `1px solid ${T.border}`, overflow: "hidden", boxShadow: `0 8px 32px ${T.bg}80` }} onClick={() => setDlOpen(false)}>
         <svg ref={svgRef} width={dims.w} height={dims.h} viewBox={`0 0 ${dims.w} ${dims.h}`} style={{ display: "block", width: "100%", height: "auto" }}>
           <rect width={dims.w} height={dims.h} fill={T.surface} />
           {layout?.layoutLinks.map((l, i) => (
@@ -483,7 +609,6 @@ function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLin
           })}
         </svg>
       </div>
-
       {hoverLink !== null && layout?.layoutLinks[hoverLink] && (
         <div style={{ marginTop: 10, padding: "8px 14px", borderRadius: 10, background: `${T.blue}10`, border: `1px solid ${T.blue}25`, fontSize: 13, color: T.blueSoft, display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ fontWeight: 600 }}>{layout.layoutLinks[hoverLink].source}</span>
@@ -496,23 +621,24 @@ function ChartView({ data, layout, dims, hover, setHover, hoverLink, setHoverLin
   );
 }
 
-// ─── ParsedPreview: shows what was extracted from PDF ───
-function ParsedPreview({ rawRows, onConfirm }) {
+function ParsedPreview({ rawRows }) {
   if (!rawRows || !rawRows.length) return null;
+  const matched = rawRows.filter(r => matchPL(r.label));
   return (
     <div style={{ marginTop: 16, background: T.surface, borderRadius: 12, border: `1px solid ${T.border}`, padding: 16 }}>
-      <p style={{ fontSize: 12, fontWeight: 600, color: T.amber, margin: "0 0 10px" }}>📋 PDF에서 추출된 항목 ({rawRows.length}건)</p>
+      <p style={{ fontSize: 12, fontWeight: 600, color: T.amber, margin: "0 0 10px" }}>📋 PDF에서 추출된 항목 (인식 {matched.length}/{rawRows.length}건)</p>
       <div style={{ maxHeight: 200, overflowY: "auto", marginBottom: 12 }}>
-        {rawRows.map((r, i) => (
-          <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: 12, borderBottom: `1px solid ${T.border}22` }}>
-            <span style={{ color: matchKW(r.label) ? T.text : T.textMuted }}>
-              {matchKW(r.label) ? '✓ ' : '  '}{r.label}
-            </span>
-            <span style={{ color: T.blueSoft, fontFamily: "'JetBrains Mono',monospace" }}>{formatKRW(Math.abs(r.value))}</span>
-          </div>
-        ))}
+        {rawRows.map((r, i) => {
+          const m = matchPL(r.label);
+          return (
+            <div key={i} style={{ display: "flex", justifyContent: "space-between", padding: "3px 0", fontSize: 12, borderBottom: `1px solid ${T.border}22` }}>
+              <span style={{ color: m ? T.mint : T.textMuted }}>{m ? '✓' : '·'} {r.label}</span>
+              <span style={{ color: T.blueSoft, fontFamily: "'JetBrains Mono',monospace", fontSize: 11 }}>{formatKRW(Math.abs(r.value))}</span>
+            </div>
+          );
+        })}
       </div>
-      <p style={{ fontSize: 11, color: T.textMuted, margin: 0 }}>✓ 표시된 항목이 자동 인식되었습니다. 직접 입력 화면에서 수정할 수 있습니다.</p>
+      <p style={{ fontSize: 11, color: T.textMuted, margin: 0 }}>✓ 항목은 자동 인식 완료. 직접 입력 화면에서 수정 가능합니다.</p>
     </div>
   );
 }
@@ -546,7 +672,8 @@ export default function SankeyApp() {
 
   const applyResult = useCallback((result, name) => {
     if (!result) {
-      setError("파일을 인식할 수 없습니다. 형식을 확인해주세요.");
+      setError("파일을 인식할 수 없습니다. PDF(국세청 표준재무제표), Excel, CSV 형식을 지원합니다.");
+      setLoading(false);
       return;
     }
     if (result.type === 'direct') {
@@ -558,43 +685,32 @@ export default function SankeyApp() {
       setMode("manual");
     } else if (result.type === 'error') {
       setRawRows(result.rawRows || null);
-      setError(`PDF에서 재무제표 항목을 자동 인식하지 못했습니다. 추출된 ${result.rawRows?.length || 0}건의 데이터를 확인해주세요.`);
+      setError(`PDF에서 ${result.rawRows?.length || 0}건 추출했으나 재무 항목 자동 인식에 실패했습니다. 아래 목록을 확인해주세요.`);
     }
     setFileName(name);
+    setLoading(false);
   }, []);
 
   const handleFile = useCallback(async (file) => {
     setError(null); setRawRows(null); if (!file) return;
     const ext = file.name.split(".").pop().toLowerCase();
-    setFileName(file.name);
 
     if (ext === 'csv' || ext === 'txt') {
       const reader = new FileReader();
-      reader.onload = e => {
-        const result = parseCSV(e.target.result);
-        applyResult(result, file.name);
-      };
+      reader.onload = e => applyResult(parseCSV(e.target.result), file.name);
       reader.readAsText(file);
     } else if (ext === 'xlsx' || ext === 'xls') {
       setLoading(true);
       const reader = new FileReader();
-      reader.onload = e => {
-        const result = parseExcel(e.target.result);
-        applyResult(result, file.name);
-        setLoading(false);
-      };
+      reader.onload = e => applyResult(parseExcel(e.target.result), file.name);
       reader.readAsArrayBuffer(file);
     } else if (ext === 'pdf') {
       setLoading(true);
       const reader = new FileReader();
-      reader.onload = async e => {
-        const result = await parsePDF(e.target.result);
-        applyResult(result, file.name);
-        setLoading(false);
-      };
+      reader.onload = async e => applyResult(await parsePDF(e.target.result), file.name);
       reader.readAsArrayBuffer(file);
     } else {
-      setError("지원하지 않는 형식입니다. PDF, Excel(.xlsx), CSV 파일을 사용해주세요.");
+      setError("PDF, Excel(.xlsx), CSV 파일만 지원합니다.");
     }
   }, [applyResult]);
 
@@ -607,7 +723,7 @@ export default function SankeyApp() {
     else { setData(null); setComputed(null); }
   }, [manualVals, mode]);
 
-  const reset = () => { setData(null); setMode(null); setFileName(null); setError(null); setHover(null); setHoverLink(null); setComputed(null); setManualVals({}); setRawRows(null); };
+  const reset = () => { setData(null); setMode(null); setFileName(null); setError(null); setHover(null); setHoverLink(null); setComputed(null); setManualVals({}); setRawRows(null); setLoading(false); };
 
   const layout = data ? computeSankey(data.nodes, data.links, dims.w, dims.h) : null;
   const groupColors = { "매출": T.blue, "매출원가": T.coral, "판관비": T.amber, "영업외": T.purple, "법인세": T.mintDark };
@@ -619,7 +735,6 @@ export default function SankeyApp() {
       padding: "24px",
     }}>
       <div style={{ maxWidth: 1060, margin: "0 auto" }}>
-        {/* Header */}
         <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 8 }}>
           <div style={{ width: 36, height: 36, borderRadius: 10, background: `linear-gradient(135deg,${T.blue},${T.mint})`, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 18, fontWeight: 800, color: T.white, boxShadow: `0 4px 20px ${T.blue}40` }}>鳥</div>
           <div>
@@ -627,14 +742,13 @@ export default function SankeyApp() {
             <p style={{ fontSize: 11, color: T.textMuted, margin: 0, letterSpacing: "0.5px" }}>FINANCIAL SANKEY GENERATOR</p>
           </div>
           {mode && (
-            <button onClick={reset} style={{ marginLeft: "auto", background: "none", border: `1px solid ${T.border}`, color: T.textMuted, padding: "6px 14px", borderRadius: 8, cursor: "pointer", fontSize: 12, transition: "all 0.2s" }}
+            <button onClick={reset} style={{ marginLeft: "auto", background: "none", border: `1px solid ${T.border}`, color: T.textMuted, padding: "6px 14px", borderRadius: 8, cursor: "pointer", fontSize: 12 }}
               onMouseEnter={e => { e.target.style.borderColor = T.coral; e.target.style.color = T.coral; }}
               onMouseLeave={e => { e.target.style.borderColor = T.border; e.target.style.color = T.textMuted; }}
             >← 처음으로</button>
           )}
         </div>
 
-        {/* ─── Landing ─── */}
         {!mode && (
           <div style={{ marginTop: 40 }}>
             <p style={{ fontSize: 15, color: T.textMuted, marginBottom: 28, lineHeight: 1.6 }}>
@@ -665,46 +779,38 @@ export default function SankeyApp() {
           </div>
         )}
 
-        {/* ─── Upload Mode ─── */}
         {mode === "upload" && !data && (
           <div style={{ marginTop: 32 }}>
             <div onDragOver={e => { e.preventDefault(); setDragOver(true); }} onDragLeave={() => setDragOver(false)}
               onDrop={e => { e.preventDefault(); setDragOver(false); handleFile(e.dataTransfer.files[0]); }}
-              onClick={() => fileRef.current?.click()}
-              style={{ border: `2px dashed ${dragOver ? T.blue : T.border}`, borderRadius: 16, padding: "56px 32px", textAlign: "center", cursor: "pointer", background: dragOver ? `${T.blue}08` : T.surface }}>
+              onClick={() => !loading && fileRef.current?.click()}
+              style={{ border: `2px dashed ${dragOver ? T.blue : T.border}`, borderRadius: 16, padding: "56px 32px", textAlign: "center", cursor: loading ? "wait" : "pointer", background: dragOver ? `${T.blue}08` : T.surface }}>
               <input ref={fileRef} type="file" accept=".csv,.txt,.pdf,.xlsx,.xls" style={{ display: "none" }} onChange={e => handleFile(e.target.files[0])} />
               <div style={{ fontSize: 32, marginBottom: 16 }}>{loading ? '⏳' : '📊'}</div>
               <p style={{ fontSize: 15, fontWeight: 600, margin: "0 0 8px" }}>
-                {loading ? 'PDF 분석 중...' : '파일을 드래그하거나 클릭'}
+                {loading ? '분석 중...' : '파일을 드래그하거나 클릭'}
               </p>
-              <p style={{ fontSize: 12, color: T.textMuted, margin: 0 }}>PDF · Excel(.xlsx) · CSV 지원</p>
+              <p style={{ fontSize: 12, color: T.textMuted, margin: 0 }}>
+                국세청 표준재무제표 PDF · Excel(.xlsx) · CSV
+              </p>
             </div>
-            {error && (
-              <div style={{ marginTop: 12, padding: "10px 14px", borderRadius: 10, background: `${T.coral}15`, border: `1px solid ${T.coral}30`, color: T.coral, fontSize: 13 }}>
-                {error}
-              </div>
-            )}
+            {error && <div style={{ marginTop: 12, padding: "10px 14px", borderRadius: 10, background: `${T.coral}15`, border: `1px solid ${T.coral}30`, color: T.coral, fontSize: 13 }}>{error}</div>}
             {rawRows && <ParsedPreview rawRows={rawRows} />}
           </div>
         )}
 
-        {/* ─── Upload chart result ─── */}
         {mode === "upload" && data && (
           <div style={{ marginTop: 24 }}>
             <ChartView {...{ data, layout, dims, hover, setHover, hoverLink, setHoverLink, svgRef, fileName }} />
           </div>
         )}
 
-        {/* ─── Manual Mode: side-by-side ─── */}
         {mode === "manual" && (
           <div style={{ marginTop: 24, display: "grid", gridTemplateColumns: data ? "280px 1fr" : "1fr", gap: 20, alignItems: "start" }}>
-            <div style={{
-              background: T.surface, borderRadius: 16, border: `1px solid ${T.border}`, padding: "20px",
-              position: "sticky", top: 24, maxHeight: "85vh", overflowY: "auto",
-            }}>
+            <div style={{ background: T.surface, borderRadius: 16, border: `1px solid ${T.border}`, padding: "20px", position: "sticky", top: 24, maxHeight: "85vh", overflowY: "auto" }}>
               <p style={{ fontSize: 14, fontWeight: 700, margin: "0 0 16px" }}>
                 수치 입력
-                {rawRows && <span style={{ fontSize: 11, color: T.amber, fontWeight: 400, marginLeft: 8 }}>PDF에서 자동 추출됨</span>}
+                {rawRows && <span style={{ fontSize: 11, color: T.amber, fontWeight: 400, marginLeft: 8 }}>PDF 자동 추출</span>}
               </p>
               {MANUAL_FIELDS.map(g => (
                 <div key={g.group} style={{ marginBottom: 16 }}>
@@ -718,26 +824,16 @@ export default function SankeyApp() {
               ))}
               {computed && (
                 <div style={{ borderTop: `1px solid ${T.border}`, paddingTop: 14, marginTop: 8 }}>
-                  <p style={{ fontSize: 11, fontWeight: 600, color: T.mint, margin: "0 0 10px", letterSpacing: "0.5px" }}>자동 연산 결과</p>
-                  {[
-                    ["총매출", computed.매출], ["매출원가", computed.원가], ["매출총이익", computed.매출총이익],
-                    ["판관비", computed.판관비], ["영업이익", computed.영업이익],
-                    ["세전이익", computed.세전이익], ["당기순이익", computed.당기순이익],
-                  ].map(([l, v]) => (
+                  <p style={{ fontSize: 11, fontWeight: 600, color: T.mint, margin: "0 0 10px" }}>자동 연산 결과</p>
+                  {[["총매출", computed.매출], ["매출원가", computed.원가], ["매출총이익", computed.매출총이익], ["판관비", computed.판관비], ["영업이익", computed.영업이익], ["세전이익", computed.세전이익], ["당기순이익", computed.당기순이익]].map(([l, v]) => (
                     <div key={l} style={{ display: "flex", justifyContent: "space-between", marginBottom: 5, fontSize: 12 }}>
                       <span style={{ color: T.textMuted }}>{l}</span>
-                      <span style={{ color: v >= 0 ? T.mint : T.coral, fontWeight: 600, fontFamily: "'JetBrains Mono',monospace" }}>
-                        {v < 0 ? "-" : ""}{formatKRW(Math.abs(v))}
-                      </span>
+                      <span style={{ color: v >= 0 ? T.mint : T.coral, fontWeight: 600, fontFamily: "'JetBrains Mono',monospace" }}>{v < 0 ? "-" : ""}{formatKRW(Math.abs(v))}</span>
                     </div>
                   ))}
                   {computed.매출 > 0 && (
                     <div style={{ marginTop: 10, padding: "8px 10px", borderRadius: 8, background: `${T.blue}08`, border: `1px solid ${T.blue}15` }}>
-                      {[
-                        ["매출총이익률", computed.매출총이익 / computed.매출],
-                        ["영업이익률", computed.영업이익 / computed.매출],
-                        ["순이익률", computed.당기순이익 / computed.매출],
-                      ].map(([l, r]) => (
+                      {[["매출총이익률", computed.매출총이익 / computed.매출], ["영업이익률", computed.영업이익 / computed.매출], ["순이익률", computed.당기순이익 / computed.매출]].map(([l, r]) => (
                         <div key={l} style={{ display: "flex", justifyContent: "space-between", fontSize: 11, marginBottom: 3 }}>
                           <span style={{ color: T.textMuted }}>{l}</span>
                           <span style={{ color: T.blueSoft, fontWeight: 600 }}>{(r * 100).toFixed(1)}%</span>
@@ -748,21 +844,16 @@ export default function SankeyApp() {
                 </div>
               )}
             </div>
-
             {data ? (
-              <div>
-                <ChartView {...{ data, layout, dims, hover, setHover, hoverLink, setHoverLink, svgRef, fileName: fileName || "직접입력" }} />
-              </div>
+              <div><ChartView {...{ data, layout, dims, hover, setHover, hoverLink, setHoverLink, svgRef, fileName: fileName || "직접입력" }} /></div>
             ) : (
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: 300, color: T.textMuted, fontSize: 14 }}>
-                ← 좌측에 수치를 입력하면 차트가 나타납니다
-              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "center", minHeight: 300, color: T.textMuted, fontSize: 14 }}>← 좌측에 수치를 입력하면 차트가 나타납니다</div>
             )}
           </div>
         )}
 
         <div style={{ marginTop: 40, paddingTop: 20, borderTop: `1px solid ${T.border}`, textAlign: "center" }}>
-          <p style={{ fontSize: 11, color: T.textMuted, margin: 0 }}>조감도 · Financial Sankey Generator · PDF / Excel / CSV → Sankey 자동 변환</p>
+          <p style={{ fontSize: 11, color: T.textMuted, margin: 0 }}>조감도 · Financial Sankey Generator · PDF(국세청) / Excel / CSV → Sankey 자동 변환</p>
         </div>
       </div>
     </div>
